@@ -1,0 +1,6 @@
+{
+  "name": "RotaZap",
+  "description": "Painel de pedidos e entregas com WhatsApp conectado o tempo todo via QR Code ou número de telefone e envio automático de mensagens a cada mudança de status.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
