@@ -17,6 +17,9 @@ import type { AppSettings, WhatsAppState } from '../types.ts';
 interface ConnectionViewProps {
   whatsapp: WhatsAppState;
   settings: AppSettings;
+  isStaticMode: boolean;
+  apiBaseUrl: string;
+  onSaveApiBaseUrl: (url: string) => Promise<void>;
   onConnectQr: (reset?: boolean) => Promise<void>;
   onConnectPhone: (phone: string) => Promise<void>;
   onReconnect: () => Promise<void>;
@@ -28,6 +31,9 @@ interface ConnectionViewProps {
 export function ConnectionView({
   whatsapp,
   settings,
+  isStaticMode,
+  apiBaseUrl,
+  onSaveApiBaseUrl,
   onConnectQr,
   onConnectPhone,
   onReconnect,
@@ -51,11 +57,16 @@ export function ConnectionView({
   const [businessName, setBusinessName] = useState(settings.businessName);
   const [defaultCc, setDefaultCc] = useState(settings.defaultCountryCode);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [serverInput, setServerInput] = useState(apiBaseUrl);
 
   useEffect(() => {
     setBusinessName(settings.businessName);
     setDefaultCc(settings.defaultCountryCode);
   }, [settings.businessName, settings.defaultCountryCode]);
+
+  useEffect(() => {
+    setServerInput(apiBaseUrl);
+  }, [apiBaseUrl]);
 
   const phaseMeta = getPhaseMeta(whatsapp.phase);
   const isConnected = whatsapp.phase === 'connected';
@@ -150,6 +161,39 @@ export function ConnectionView({
             </button>
           ) : null}
         </div>
+
+        {isStaticMode && (
+          <div className="mt-5 rounded-lg bg-[#FFFBF2] border border-[#F0DFB6] p-4 space-y-3">
+            <div className="text-sm text-[#6B4E0C] space-y-1">
+              <p className="font-semibold">Modo navegador (sem servidor Node.js detectado)</p>
+              <p>
+                No GitHub Pages o site roda apenas no navegador, sem manter o WhatsApp conectado em segundo plano. Enquanto estiver aqui, você ainda pode clicar nos status para abrir o WhatsApp com a mensagem pronta.
+              </p>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void runAction('saveServer', () => onSaveApiBaseUrl(serverInput));
+              }}
+              className="flex flex-col sm:flex-row gap-2.5"
+            >
+              <input
+                type="url"
+                value={serverInput}
+                onChange={(e) => setServerInput(e.target.value)}
+                placeholder="https://seu-servidor.exemplo.com"
+                className="flex-1 rounded-lg border border-[#E2CFA0] bg-white px-3 py-2 text-sm font-mono text-[#141A16] focus:outline-none focus:ring-2 focus:ring-[#128C4A]/25 focus:border-[#128C4A]"
+              />
+              <button
+                type="submit"
+                disabled={busyAction !== null}
+                className="px-4 py-2 text-xs font-medium text-white bg-[#141A16] hover:bg-[#232D27] rounded-lg transition-colors whitespace-nowrap"
+              >
+                {busyAction === 'saveServer' ? 'Testando...' : 'Conectar servidor'}
+              </button>
+            </form>
+          </div>
+        )}
 
         {whatsapp.lastError && (
           <div className="mt-5 rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-800">

@@ -14,7 +14,19 @@ import { OrderModal } from './components/OrderModal.tsx';
 import { OrdersView } from './components/OrdersView.tsx';
 import { QuickMessageModal } from './components/QuickMessageModal.tsx';
 import { TemplatesView } from './components/TemplatesView.tsx';
-import { apiRequest, getPhaseMeta } from './lib/format.ts';
+import { apiRequest, getPhaseMeta, previewTemplate } from './lib/format.ts';
+import {
+  appendLocalLog,
+  buildWhatsAppDeepLink,
+  createLocalOrder,
+  createLocalStatus,
+  getSavedApiBaseUrl,
+  loadLocalStore,
+  normalizeDigits,
+  saveApiBaseUrl,
+  saveLocalStore,
+  type LocalStoreData,
+} from './lib/localStore.ts';
 import type {
   AppSettings,
   BootstrapPayload,
@@ -32,6 +44,8 @@ interface ToastState {
   id: number;
   kind: 'success' | 'error' | 'info';
   message: string;
+  actionHref?: string;
+  actionLabel?: string;
 }
 
 const DEFAULT_WHATSAPP: WhatsAppState = {
@@ -62,7 +76,8 @@ export default function App() {
   const [tab, setTab] = useState<ActiveTab>('orders');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [isStaticMode, setIsStaticMode] = useState(false);
+  const [apiBaseUrl, setApiBaseUrl] = useState<string>(() => getSavedApiBaseUrl());
 
   const [whatsapp, setWhatsapp] = useState<WhatsAppState>(DEFAULT_WHATSAPP);
   const [statuses, setStatuses] = useState<StatusDefinition[]>([]);
@@ -75,40 +90,86 @@ export default function App() {
   const [quickMsgOrder, setQuickMsgOrder] = useState<OrderRecord | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
 
-  const showToast = useCallback((kind: ToastState['kind'], message: string) => {
-    const id = Date.now();
-    setToast({ id, kind, message });
-    setTimeout(() => {
-      setToast((prev) => (prev?.id === id ? null : prev));
-    }, 4500);
+  const showToast = useCallback(
+    (
+      kind: ToastState['kind'],
+      message: string,
+      action?: { href: string; label: string }
+    ) => {
+      const id = Date.now();
+      setToast({
+        id,
+        kind,
+        message,
+        actionHref: action?.href,
+        actionLabel: action?.label,
+      });
+      setTimeout(() => {
+        setToast((prev) => (prev?.id === id ? null : prev));
+      }, action ? 9000 : 4500);
+    },
+    []
+  );
+
+  const applyLocalStore = useCallback((store: LocalStoreData) => {
+    setStatuses(store.statuses);
+    setOrders(store.orders);
+    setLogs(store.logs);
+    setSettings(store.settings);
+    setWhatsapp(DEFAULT_WHATSAPP);
   }, []);
 
-  const loadBootstrap = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
-    try {
-      const res = await apiRequest<BootstrapPayload & { error?: string }>('/api/bootstrap');
-      if (!res.ok) {
-        throw new Error(res.data.error || 'Falha ao carregar dados do servidor.');
+  const updateLocalStore = useCallback(
+    (updater: (current: LocalStoreData) => LocalStoreData): LocalStoreData => {
+      const next = updater(loadLocalStore());
+      saveLocalStore(next);
+      setStatuses(next.statuses);
+      setOrders(next.orders);
+      setLogs(next.logs);
+      setSettings(next.settings);
+      return next;
+    },
+    []
+  );
+
+  const loadBootstrap = useCallback(
+    async (overrideBase?: string) => {
+      const base = overrideBase !== undefined ? overrideBase : apiBaseUrl;
+      setLoading(true);
+      try {
+        const res = await apiRequest<BootstrapPayload & { error?: string }>(
+          '/api/bootstrap',
+          undefined,
+          base
+        );
+        if (!res.ok || !res.data || !Array.isArray(res.data.statuses)) {
+          throw new Error('backend-unavailable');
+        }
+        setIsStaticMode(false);
+        setWhatsapp(res.data.whatsapp);
+        setStatuses(res.data.statuses);
+        setOrders(res.data.orders);
+        setLogs(res.data.logs);
+        setSettings(res.data.settings);
+      } catch {
+        // Sem backend Node.js (ex.: GitHub Pages) — opera em modo navegador com localStorage
+        setIsStaticMode(true);
+        applyLocalStore(loadLocalStore());
+      } finally {
+        setLoading(false);
       }
-      setWhatsapp(res.data.whatsapp);
-      setStatuses(res.data.statuses);
-      setOrders(res.data.orders);
-      setLogs(res.data.logs);
-      setSettings(res.data.settings);
-    } catch (err) {
-      setLoadError(
-        err instanceof Error ? err.message : 'Não foi possível conectar ao servidor local.'
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    },
+    [apiBaseUrl, applyLocalStore]
+  );
 
   useEffect(() => {
     void loadBootstrap();
+  }, [loadBootstrap]);
 
-    const source = new EventSource('/api/events');
+  useEffect(() => {
+    if (isStaticMode) return;
+    const eventsUrl = apiBaseUrl ? `${apiBaseUrl}/api/events` : '/api/events';
+    const source = new EventSource(eventsUrl);
     source.addEventListener('whatsapp', (evt) => {
       try {
         const next = JSON.parse((evt as MessageEvent).data) as WhatsAppState;
@@ -160,14 +221,34 @@ export default function App() {
     return () => {
       source.close();
     };
-  }, [loadBootstrap]);
+  }, [apiBaseUrl, isStaticMode]);
+
+  async function handleSaveApiBaseUrl(rawUrl: string) {
+    const clean = saveApiBaseUrl(rawUrl);
+    setApiBaseUrl(clean);
+    await loadBootstrap(clean);
+    if (!clean) {
+      showToast('info', 'Endereço do servidor removido.');
+    }
+  }
 
   // --- Handlers WhatsApp ---
   async function handleConnectQr(reset = false) {
-    const res = await apiRequest<WhatsAppState & { error?: string }>('/api/whatsapp/connect-qr', {
-      method: 'POST',
-      body: JSON.stringify({ reset }),
-    });
+    if (isStaticMode) {
+      showToast(
+        'info',
+        'No GitHub Pages não há servidor Node.js. Informe a URL do servidor abaixo para gerar QR Code.'
+      );
+      return;
+    }
+    const res = await apiRequest<WhatsAppState & { error?: string }>(
+      '/api/whatsapp/connect-qr',
+      {
+        method: 'POST',
+        body: JSON.stringify({ reset }),
+      },
+      apiBaseUrl
+    );
     if (!res.ok) {
       showToast('error', res.data.error || 'Erro ao iniciar conexão por QR Code.');
       return;
@@ -176,12 +257,20 @@ export default function App() {
   }
 
   async function handleConnectPhone(phone: string) {
+    if (isStaticMode) {
+      showToast(
+        'info',
+        'No GitHub Pages não há servidor Node.js. Informe a URL do servidor abaixo para gerar o código.'
+      );
+      return;
+    }
     const res = await apiRequest<WhatsAppState & { error?: string }>(
       '/api/whatsapp/connect-phone',
       {
         method: 'POST',
         body: JSON.stringify({ phone }),
-      }
+      },
+      apiBaseUrl
     );
     if (!res.ok) {
       showToast('error', res.data.error || 'Erro ao solicitar código pelo número.');
@@ -192,9 +281,12 @@ export default function App() {
   }
 
   async function handleReconnect() {
-    const res = await apiRequest<WhatsAppState & { error?: string }>('/api/whatsapp/reconnect', {
-      method: 'POST',
-    });
+    if (isStaticMode) return;
+    const res = await apiRequest<WhatsAppState & { error?: string }>(
+      '/api/whatsapp/reconnect',
+      { method: 'POST' },
+      apiBaseUrl
+    );
     if (!res.ok) {
       showToast('error', res.data.error || 'Falha ao reconectar.');
       return;
@@ -204,10 +296,15 @@ export default function App() {
   }
 
   async function handleDisconnect(logout: boolean) {
-    const res = await apiRequest<WhatsAppState & { error?: string }>('/api/whatsapp/disconnect', {
-      method: 'POST',
-      body: JSON.stringify({ logout }),
-    });
+    if (isStaticMode) return;
+    const res = await apiRequest<WhatsAppState & { error?: string }>(
+      '/api/whatsapp/disconnect',
+      {
+        method: 'POST',
+        body: JSON.stringify({ logout }),
+      },
+      apiBaseUrl
+    );
     if (!res.ok) {
       showToast('error', res.data.error || 'Falha ao desconectar.');
       return;
@@ -217,10 +314,22 @@ export default function App() {
   }
 
   async function handleTestSend(phone: string, message: string): Promise<boolean> {
-    const res = await apiRequest<DispatchOutcome & { error?: string }>('/api/whatsapp/test', {
-      method: 'POST',
-      body: JSON.stringify({ phone, message }),
-    });
+    if (isStaticMode) {
+      const link = buildWhatsAppDeepLink(phone, message, settings.defaultCountryCode);
+      showToast('info', 'Modo navegador ativo.', {
+        href: link,
+        label: 'Abrir no WhatsApp',
+      });
+      return true;
+    }
+    const res = await apiRequest<DispatchOutcome & { error?: string }>(
+      '/api/whatsapp/test',
+      {
+        method: 'POST',
+        body: JSON.stringify({ phone, message }),
+      },
+      apiBaseUrl
+    );
     if (!res.ok) {
       showToast('error', res.data.reason || res.data.error || 'Falha ao enviar teste.');
       return false;
@@ -230,10 +339,22 @@ export default function App() {
   }
 
   async function handleUpdateSettings(patch: Partial<AppSettings>) {
-    const res = await apiRequest<AppSettings & { error?: string }>('/api/settings', {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    });
+    if (isStaticMode) {
+      updateLocalStore((store) => ({
+        ...store,
+        settings: { ...store.settings, ...patch },
+      }));
+      showToast('success', 'Configurações salvas neste navegador.');
+      return;
+    }
+    const res = await apiRequest<AppSettings & { error?: string }>(
+      '/api/settings',
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+      apiBaseUrl
+    );
     if (!res.ok) {
       showToast('error', res.data.error || 'Erro ao salvar configurações.');
       return;
@@ -256,13 +377,44 @@ export default function App() {
     notifyEnabled: boolean;
     sendInitialMessage?: boolean;
   }): Promise<boolean> {
+    if (isStaticMode) {
+      if (payload.id) {
+        updateLocalStore((store) => ({
+          ...store,
+          orders: store.orders.map((o) =>
+            o.id === payload.id
+              ? {
+                  ...o,
+                  code: payload.code || o.code,
+                  customerName: payload.customerName,
+                  phone: normalizeDigits(payload.phone, store.settings.defaultCountryCode),
+                  items: payload.items,
+                  address: payload.address,
+                  eta: payload.eta,
+                  notes: payload.notes,
+                  notifyEnabled: payload.notifyEnabled,
+                  updatedAt: new Date().toISOString(),
+                }
+              : o
+          ),
+        }));
+        showToast('success', 'Pedido atualizado neste navegador.');
+        return true;
+      }
+      const { order } = createLocalOrder(loadLocalStore(), payload);
+      applyLocalStore(loadLocalStore());
+      showToast('success', `Pedido ${order.code} cadastrado neste navegador.`);
+      return true;
+    }
+
     if (payload.id) {
       const res = await apiRequest<OrderRecord & { error?: string }>(
         `/api/orders/${payload.id}`,
         {
           method: 'PATCH',
           body: JSON.stringify(payload),
-        }
+        },
+        apiBaseUrl
       );
       if (!res.ok) {
         showToast('error', res.data.error || 'Erro ao atualizar pedido.');
@@ -277,10 +429,14 @@ export default function App() {
       order?: OrderRecord;
       dispatch?: DispatchOutcome;
       error?: string;
-    }>('/api/orders', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+    }>(
+      '/api/orders',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      apiBaseUrl
+    );
     if (!res.ok || !res.data.order) {
       showToast('error', res.data.error || 'Erro ao cadastrar pedido.');
       return false;
@@ -303,14 +459,66 @@ export default function App() {
   }
 
   async function handleChangeStatus(orderId: string, statusId: string) {
+    if (isStaticMode) {
+      const store = loadLocalStore();
+      const order = store.orders.find((o) => o.id === orderId);
+      const st = store.statuses.find((s) => s.id === statusId);
+      if (!order || !st) return;
+
+      const updatedOrder: OrderRecord = {
+        ...order,
+        statusId: st.id,
+        updatedAt: new Date().toISOString(),
+      };
+      const text = previewTemplate(st.template, st.label, store.settings.businessName, updatedOrder);
+      const nextOrders = store.orders.map((o) => (o.id === orderId ? updatedOrder : o));
+      const updatedStore: LocalStoreData = { ...store, orders: nextOrders };
+
+      if (order.notifyEnabled && st.autoSend && text.trim()) {
+        const logged = appendLocalLog(updatedStore, {
+          orderId: updatedOrder.id,
+          orderCode: updatedOrder.code,
+          customerName: updatedOrder.customerName,
+          phone: updatedOrder.phone,
+          statusId: st.id,
+          statusLabel: st.label,
+          message: text,
+          trigger: 'auto',
+          state: 'queued',
+          error: 'Modo navegador (GitHub Pages): use o link para enviar pelo WhatsApp.',
+          whatsappMessageId: null,
+        });
+        applyLocalStore(logged.store);
+        const link = buildWhatsAppDeepLink(
+          updatedOrder.phone,
+          text,
+          store.settings.defaultCountryCode
+        );
+        showToast(
+          'info',
+          `${updatedOrder.code} → ${st.shortLabel}. Toque ao lado para enviar no WhatsApp.`,
+          { href: link, label: 'Abrir no WhatsApp' }
+        );
+      } else {
+        saveLocalStore(updatedStore);
+        applyLocalStore(updatedStore);
+        showToast('info', `${updatedOrder.code} atualizado para "${st.shortLabel}".`);
+      }
+      return;
+    }
+
     const res = await apiRequest<{
       order?: OrderRecord;
       dispatch?: DispatchOutcome;
       error?: string;
-    }>(`/api/orders/${orderId}/status`, {
-      method: 'POST',
-      body: JSON.stringify({ statusId }),
-    });
+    }>(
+      `/api/orders/${orderId}/status`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ statusId }),
+      },
+      apiBaseUrl
+    );
     if (!res.ok || !res.data.order) {
       showToast('error', res.data.error || 'Não foi possível alterar o status.');
       return;
@@ -341,10 +549,29 @@ export default function App() {
   }
 
   async function handleToggleNotify(order: OrderRecord) {
-    const res = await apiRequest<OrderRecord & { error?: string }>(`/api/orders/${order.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ notifyEnabled: !order.notifyEnabled }),
-    });
+    if (isStaticMode) {
+      updateLocalStore((store) => ({
+        ...store,
+        orders: store.orders.map((o) =>
+          o.id === order.id ? { ...o, notifyEnabled: !o.notifyEnabled } : o
+        ),
+      }));
+      showToast(
+        'info',
+        !order.notifyEnabled
+          ? `Avisos reativados para ${order.customerName}.`
+          : `Avisos silenciados para ${order.customerName}.`
+      );
+      return;
+    }
+    const res = await apiRequest<OrderRecord & { error?: string }>(
+      `/api/orders/${order.id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ notifyEnabled: !order.notifyEnabled }),
+      },
+      apiBaseUrl
+    );
     if (!res.ok) {
       showToast('error', res.data.error || 'Erro ao atualizar preferência.');
       return;
@@ -359,9 +586,19 @@ export default function App() {
   }
 
   async function handleDeleteOrder(order: OrderRecord) {
-    const res = await apiRequest<{ ok?: boolean; error?: string }>(`/api/orders/${order.id}`, {
-      method: 'DELETE',
-    });
+    if (isStaticMode) {
+      updateLocalStore((store) => ({
+        ...store,
+        orders: store.orders.filter((o) => o.id !== order.id),
+      }));
+      showToast('info', `Pedido ${order.code} removido.`);
+      return;
+    }
+    const res = await apiRequest<{ ok?: boolean; error?: string }>(
+      `/api/orders/${order.id}`,
+      { method: 'DELETE' },
+      apiBaseUrl
+    );
     if (!res.ok) {
       showToast('error', res.data.error || 'Erro ao excluir pedido.');
       return;
@@ -371,12 +608,23 @@ export default function App() {
   }
 
   async function handleSendQuickMessage(orderId: string, message: string): Promise<boolean> {
+    if (isStaticMode) {
+      const order = orders.find((o) => o.id === orderId);
+      if (!order) return false;
+      const link = buildWhatsAppDeepLink(order.phone, message, settings.defaultCountryCode);
+      showToast('info', 'Mensagem pronta para envio.', {
+        href: link,
+        label: 'Abrir no WhatsApp',
+      });
+      return true;
+    }
     const res = await apiRequest<DispatchOutcome & { error?: string }>(
       `/api/orders/${orderId}/send-message`,
       {
         method: 'POST',
         body: JSON.stringify({ message }),
-      }
+      },
+      apiBaseUrl
     );
     if (!res.ok) {
       showToast('error', res.data.reason || res.data.error || 'Não foi possível enviar.');
@@ -391,10 +639,22 @@ export default function App() {
     id: string,
     patch: Partial<Pick<StatusDefinition, 'label' | 'shortLabel' | 'tone' | 'autoSend' | 'template'>>
   ): Promise<boolean> {
-    const res = await apiRequest<StatusDefinition & { error?: string }>(`/api/statuses/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    });
+    if (isStaticMode) {
+      updateLocalStore((store) => ({
+        ...store,
+        statuses: store.statuses.map((s) => (s.id === id ? { ...s, ...patch } : s)),
+      }));
+      showToast('success', 'Mensagem salva neste navegador.');
+      return true;
+    }
+    const res = await apiRequest<StatusDefinition & { error?: string }>(
+      `/api/statuses/${id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+      apiBaseUrl
+    );
     if (!res.ok) {
       showToast('error', res.data.error || 'Erro ao salvar botão.');
       return false;
@@ -411,10 +671,20 @@ export default function App() {
     autoSend: boolean;
     template: string;
   }): Promise<StatusDefinition | null> {
-    const res = await apiRequest<StatusDefinition & { error?: string }>('/api/statuses', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+    if (isStaticMode) {
+      const { store, status } = createLocalStatus(loadLocalStore(), payload);
+      applyLocalStore(store);
+      showToast('success', `Botão "${status.shortLabel}" criado.`);
+      return status;
+    }
+    const res = await apiRequest<StatusDefinition & { error?: string }>(
+      '/api/statuses',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      apiBaseUrl
+    );
     if (!res.ok) {
       showToast('error', res.data.error || 'Erro ao criar botão.');
       return null;
@@ -425,9 +695,25 @@ export default function App() {
   }
 
   async function handleDeleteStatusDef(id: string): Promise<boolean> {
-    const res = await apiRequest<{ ok?: boolean; error?: string }>(`/api/statuses/${id}`, {
-      method: 'DELETE',
-    });
+    if (isStaticMode) {
+      updateLocalStore((store) => {
+        if (store.statuses.length <= 2) return store;
+        const remaining = store.statuses.filter((s) => s.id !== id);
+        const fallback = remaining[0]?.id || 'recebido';
+        return {
+          ...store,
+          statuses: remaining,
+          orders: store.orders.map((o) => (o.statusId === id ? { ...o, statusId: fallback } : o)),
+        };
+      });
+      showToast('info', 'Botão removido.');
+      return true;
+    }
+    const res = await apiRequest<{ ok?: boolean; error?: string }>(
+      `/api/statuses/${id}`,
+      { method: 'DELETE' },
+      apiBaseUrl
+    );
     if (!res.ok) {
       showToast('error', res.data.error || 'Erro ao excluir botão.');
       return false;
@@ -439,9 +725,21 @@ export default function App() {
 
   // --- Handlers Histórico ---
   async function handleRetryLog(logId: string) {
-    const res = await apiRequest<{ ok?: boolean; error?: string }>(`/api/logs/${logId}/retry`, {
-      method: 'POST',
-    });
+    if (isStaticMode) {
+      const log = logs.find((l) => l.id === logId);
+      if (!log) return;
+      const link = buildWhatsAppDeepLink(log.phone, log.message, settings.defaultCountryCode);
+      showToast('info', 'Envio manual pelo WhatsApp.', {
+        href: link,
+        label: 'Abrir no WhatsApp',
+      });
+      return;
+    }
+    const res = await apiRequest<{ ok?: boolean; error?: string }>(
+      `/api/logs/${logId}/retry`,
+      { method: 'POST' },
+      apiBaseUrl
+    );
     if (!res.ok) {
       showToast('error', res.data.error || 'Erro ao reenviar mensagem.');
       return;
@@ -450,7 +748,12 @@ export default function App() {
   }
 
   async function handleClearLogs() {
-    const res = await apiRequest<{ ok?: boolean }>('/api/logs', { method: 'DELETE' });
+    if (isStaticMode) {
+      updateLocalStore((store) => ({ ...store, logs: [] }));
+      showToast('info', 'Histórico limpo.');
+      return;
+    }
+    const res = await apiRequest<{ ok?: boolean }>('/api/logs', { method: 'DELETE' }, apiBaseUrl);
     if (res.ok) {
       setLogs([]);
       showToast('info', 'Histórico limpo.');
@@ -464,7 +767,12 @@ export default function App() {
     { id: 'orders', label: 'Painel de envios', icon: Package },
     { id: 'connection', label: 'Conexão WhatsApp', icon: Smartphone },
     { id: 'templates', label: 'Mensagens automáticas', icon: MessageSquareText },
-    { id: 'logs', label: 'Histórico', icon: History, badge: failedCount > 0 ? failedCount : undefined },
+    {
+      id: 'logs',
+      label: 'Histórico',
+      icon: History,
+      badge: failedCount > 0 ? failedCount : undefined,
+    },
   ];
 
   const pageTitle: Record<ActiveTab, { title: string; subtitle: string }> = {
@@ -488,7 +796,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex bg-[#F6F7F6] text-[#141A16]">
-      {/* Drawer mobile */}
       {mobileMenuOpen && (
         <div
           className="fixed inset-0 z-40 bg-black/35 lg:hidden"
@@ -496,7 +803,6 @@ export default function App() {
         />
       )}
 
-      {/* Sidebar */}
       <aside
         className={`fixed inset-y-0 left-0 z-50 w-64 bg-white border-r border-[#E2E6E3] flex flex-col transition-transform duration-200 lg:static lg:translate-x-0 ${
           mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
@@ -575,7 +881,6 @@ export default function App() {
           })}
         </nav>
 
-        {/* Estado real da conexão no rodapé da barra lateral */}
         <div className="p-4 border-t border-[#ECEFED]">
           <button
             type="button"
@@ -591,19 +896,20 @@ export default function App() {
                 aria-hidden="true"
               />
               <span className={`text-xs font-semibold ${phaseMeta.textClass} truncate`}>
-                {phaseMeta.shortLabel}
+                {isStaticMode ? 'Modo navegador' : phaseMeta.shortLabel}
               </span>
             </div>
             <p className="text-[11px] text-[#5C6660] mt-1 truncate">
-              {whatsapp.phase === 'connected'
-                ? 'Reconexão automática ativa'
-                : 'Clique para conectar'}
+              {isStaticMode
+                ? 'Sem servidor conectado'
+                : whatsapp.phase === 'connected'
+                  ? 'Reconexão automática ativa'
+                  : 'Clique para conectar'}
             </p>
           </button>
         </div>
       </aside>
 
-      {/* Conteúdo principal */}
       <div className="flex-1 min-w-0 flex flex-col">
         <header className="h-16 bg-white border-b border-[#E2E6E3] px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4 sticky top-0 z-30">
           <div className="flex items-center gap-3 min-w-0">
@@ -627,7 +933,7 @@ export default function App() {
               className="hidden sm:inline-flex items-center gap-2 text-xs font-medium text-[#4B554F] hover:text-[#141A16] transition-colors whitespace-nowrap"
             >
               <span className={`w-2 h-2 rounded-full ${phaseMeta.dotClass}`} aria-hidden="true" />
-              {phaseMeta.shortLabel}
+              {isStaticMode ? 'Modo navegador' : phaseMeta.shortLabel}
             </button>
 
             <button
@@ -654,17 +960,6 @@ export default function App() {
               <div className="h-14 w-full bg-[#F2F4F2] rounded animate-pulse" />
               <div className="h-14 w-full bg-[#F2F4F2] rounded animate-pulse" />
             </div>
-          ) : loadError ? (
-            <div className="rounded-xl bg-white border border-red-200 p-8 text-center">
-              <p className="text-base font-semibold text-red-800">{loadError}</p>
-              <button
-                type="button"
-                onClick={() => void loadBootstrap()}
-                className="mt-4 px-4 py-2 text-sm font-medium text-white bg-[#141A16] rounded-lg hover:bg-[#242D28]"
-              >
-                Tentar novamente
-              </button>
-            </div>
           ) : tab === 'orders' ? (
             <OrdersView
               orders={orders}
@@ -689,6 +984,9 @@ export default function App() {
             <ConnectionView
               whatsapp={whatsapp}
               settings={settings}
+              isStaticMode={isStaticMode}
+              apiBaseUrl={apiBaseUrl}
+              onSaveApiBaseUrl={handleSaveApiBaseUrl}
               onConnectQr={handleConnectQr}
               onConnectPhone={handleConnectPhone}
               onReconnect={handleReconnect}
@@ -708,7 +1006,7 @@ export default function App() {
           ) : (
             <LogsView
               logs={logs}
-              whatsappConnected={whatsapp.phase === 'connected'}
+              whatsappConnected={whatsapp.phase === 'connected' || isStaticMode}
               onRetry={handleRetryLog}
               onClearAll={handleClearLogs}
             />
@@ -716,7 +1014,6 @@ export default function App() {
         </main>
       </div>
 
-      {/* Modais */}
       <OrderModal
         open={orderModalOpen}
         onClose={() => {
@@ -731,17 +1028,16 @@ export default function App() {
 
       <QuickMessageModal
         order={quickMsgOrder}
-        whatsappConnected={whatsapp.phase === 'connected'}
+        whatsappConnected={whatsapp.phase === 'connected' || isStaticMode}
         onClose={() => setQuickMsgOrder(null)}
         onSend={handleSendQuickMessage}
       />
 
-      {/* Toast discreto de retorno real */}
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className={`fixed bottom-5 right-5 z-50 max-w-sm rounded-lg px-4 py-3 text-sm font-medium shadow-md border ${
+          className={`fixed bottom-5 right-5 left-5 sm:left-auto z-50 sm:max-w-md rounded-lg px-4 py-3 text-sm font-medium shadow-md border flex flex-wrap items-center justify-between gap-3 ${
             toast.kind === 'success'
               ? 'bg-[#128C4A] text-white border-[#0E703B]'
               : toast.kind === 'error'
@@ -749,7 +1045,17 @@ export default function App() {
                 : 'bg-[#141A16] text-white border-[#141A16]'
           }`}
         >
-          {toast.message}
+          <span>{toast.message}</span>
+          {toast.actionHref && toast.actionLabel && (
+            <a
+              href={toast.actionHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-3 py-1.5 text-xs font-semibold bg-white text-[#141A16] rounded-md hover:bg-[#F2F4F2] whitespace-nowrap shrink-0"
+            >
+              {toast.actionLabel}
+            </a>
+          )}
         </div>
       )}
     </div>

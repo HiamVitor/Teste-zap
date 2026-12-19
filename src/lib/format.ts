@@ -185,20 +185,30 @@ export function previewTemplate(
 
 export async function apiRequest<T>(
   url: string,
-  options?: RequestInit
+  options?: RequestInit,
+  baseUrl = ''
 ): Promise<{ ok: boolean; status: number; data: T }> {
-  const res = await fetch(url, {
+  const fullUrl = baseUrl ? `${baseUrl.replace(/\/+$/, '')}${url}` : url;
+  const res = await fetch(fullUrl, {
     headers: {
       'Content-Type': 'application/json',
       ...(options?.headers || {}),
     },
     ...options,
   });
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    return {
+      ok: false,
+      status: res.status,
+      data: {} as T,
+    };
+  }
   let data: T;
   try {
     data = (await res.json()) as T;
   } catch {
-    data = {} as T;
+    return { ok: false, status: res.status, data: {} as T };
   }
   return { ok: res.ok, status: res.status, data };
 }
