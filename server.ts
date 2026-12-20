@@ -287,6 +287,56 @@ app.post('/api/whatsapp/test', async (req, res) => {
   res.json(outcome);
 });
 
+app.post('/api/whatsapp/send-direct', async (req, res) => {
+  const store = getStore();
+  const phone = normalizePhoneDigits(
+    typeof req.body?.phone === 'string' ? req.body.phone : '',
+    store.settings.defaultCountryCode
+  );
+  const message =
+    typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 1000) : '';
+  const customerName =
+    typeof req.body?.customerName === 'string'
+      ? req.body.customerName.trim().slice(0, 120)
+      : 'Cliente';
+  const orderCode =
+    typeof req.body?.orderCode === 'string' && req.body.orderCode.trim()
+      ? req.body.orderCode.trim().slice(0, 24)
+      : null;
+  const statusLabel =
+    typeof req.body?.statusLabel === 'string' && req.body.statusLabel.trim()
+      ? req.body.statusLabel.trim().slice(0, 60)
+      : 'Automação';
+  const trigger =
+    req.body?.trigger === 'manual' || req.body?.trigger === 'test' ? req.body.trigger : 'auto';
+
+  if (phone.length < 10) {
+    res.status(400).json({ attempted: false, state: 'failed', reason: 'Número inválido.' });
+    return;
+  }
+  if (!message) {
+    res.status(400).json({ attempted: false, state: 'failed', reason: 'Mensagem vazia.' });
+    return;
+  }
+
+  const outcome = await dispatchWhatsApp({
+    orderId: null,
+    orderCode,
+    customerName,
+    phone,
+    statusId: null,
+    statusLabel: `${statusLabel} · Nuvem`,
+    message,
+    trigger,
+  });
+
+  if (outcome.state === 'failed') {
+    res.status(409).json(outcome);
+    return;
+  }
+  res.json(outcome);
+});
+
 app.get('/api/orders', (_req, res) => {
   res.json(getStore().orders);
 });

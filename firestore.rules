@@ -1,0 +1,251 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Bloqueio global padrão (default-deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helpers reutilizáveis ---
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(ownerId) {
+      return isSignedIn() && request.auth.uid == ownerId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // --- Validação de Workspace ---
+    function isValidWorkspace(data, ownerId) {
+      return data.keys().hasAll([
+          'ownerId', 'businessName', 'defaultCountryCode',
+          'autoReconnect', 'autoStartSession', 'relayConnected', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'businessName', 'defaultCountryCode',
+          'autoReconnect', 'autoStartSession', 'relayConnected',
+          'relayPhone', 'relayName', 'relayHeartbeatAt', 'updatedAt'
+        ])
+        && data.ownerId == ownerId
+        && isValidString(data.businessName, 1, 80)
+        && isValidString(data.defaultCountryCode, 1, 4)
+        && data.defaultCountryCode.matches('^[0-9]+$')
+        && data.autoReconnect is bool
+        && data.autoStartSession is bool
+        && data.relayConnected is bool
+        && (!('relayPhone' in data) || isValidString(data.relayPhone, 0, 24))
+        && (!('relayName' in data) || isValidString(data.relayName, 0, 80))
+        && (!('relayHeartbeatAt' in data) || data.relayHeartbeatAt is timestamp)
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Validação de Pedido (contém PII: nome, telefone, endereço) ---
+    function isValidOrder(data, ownerId) {
+      return data.keys().hasAll([
+          'ownerId', 'code', 'customerName', 'phone', 'items', 'address',
+          'eta', 'notes', 'statusId', 'notifyEnabled', 'lastMessageState',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'code', 'customerName', 'phone', 'items', 'address',
+          'eta', 'notes', 'statusId', 'notifyEnabled', 'lastMessageAt',
+          'lastMessageState', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == ownerId
+        && isValidString(data.code, 1, 24)
+        && isValidString(data.customerName, 1, 120)
+        && isValidString(data.phone, 10, 20)
+        && data.phone.matches('^[0-9]+$')
+        && isValidString(data.items, 0, 240)
+        && isValidString(data.address, 0, 240)
+        && isValidString(data.eta, 0, 80)
+        && isValidString(data.notes, 0, 240)
+        && isValidId(data.statusId) && data.statusId.size() <= 64
+        && data.notifyEnabled is bool
+        && (!('lastMessageAt' in data) || isValidString(data.lastMessageAt, 0, 40))
+        && data.lastMessageState in ['none', 'queued', 'sent', 'failed']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Validação de Botão de Status ---
+    function isValidStatusButton(data, ownerId) {
+      return data.keys().hasAll([
+          'ownerId', 'label', 'shortLabel', 'tone', 'autoSend',
+          'template', 'sortOrder', 'isDefault', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'label', 'shortLabel', 'tone', 'autoSend',
+          'template', 'sortOrder', 'isDefault', 'updatedAt'
+        ])
+        && data.ownerId == ownerId
+        && isValidString(data.label, 1, 60)
+        && isValidString(data.shortLabel, 1, 28)
+        && data.tone in ['slate', 'amber', 'blue', 'emerald', 'teal', 'rose']
+        && data.autoSend is bool
+        && isValidString(data.template, 0, 1000)
+        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 100
+        && data.isDefault is bool
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Validação da Fila de Disparo Automático ---
+    function isValidDispatchJob(data, ownerId) {
+      return data.keys().hasAll([
+          'ownerId', 'customerName', 'phone', 'statusLabel',
+          'message', 'trigger', 'state', 'origin', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'orderId', 'orderCode', 'customerName', 'phone',
+          'statusId', 'statusLabel', 'message', 'trigger', 'state',
+          'error', 'whatsappMessageId', 'origin', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == ownerId
+        && (!('orderId' in data) || isValidString(data.orderId, 0, 128))
+        && (!('orderCode' in data) || isValidString(data.orderCode, 0, 24))
+        && isValidString(data.customerName, 1, 120)
+        && isValidString(data.phone, 10, 20)
+        && data.phone.matches('^[0-9]+$')
+        && (!('statusId' in data) || isValidString(data.statusId, 0, 64))
+        && isValidString(data.statusLabel, 1, 60)
+        && isValidString(data.message, 1, 1000)
+        && data.trigger in ['auto', 'manual', 'test']
+        && data.state in ['pending', 'processing', 'sent', 'failed']
+        && (!('error' in data) || isValidString(data.error, 0, 300))
+        && (!('whatsappMessageId' in data) || isValidString(data.whatsappMessageId, 0, 128))
+        && isValidString(data.origin, 1, 80)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /workspaces/{ownerId} {
+      allow get: if isValidId(ownerId) && isOwner(ownerId);
+      allow create: if isOwner(ownerId)
+        && isValidId(ownerId)
+        && isValidWorkspace(incoming(), ownerId)
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(ownerId)
+        && isValidId(ownerId)
+        && isValidWorkspace(incoming(), ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'businessName', 'defaultCountryCode', 'autoReconnect', 'autoStartSession', 'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'relayConnected', 'relayPhone', 'relayName', 'relayHeartbeatAt', 'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'businessName', 'defaultCountryCode', 'autoReconnect', 'autoStartSession',
+            'relayConnected', 'relayPhone', 'relayName', 'relayHeartbeatAt', 'updatedAt'
+          ])
+        );
+      allow delete: if false;
+
+      match /orders/{orderId} {
+        allow get: if isValidId(ownerId) && isValidId(orderId) && isOwner(ownerId);
+        allow list: if isOwner(ownerId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(ownerId)
+          && isValidId(ownerId)
+          && isValidId(orderId)
+          && isValidOrder(incoming(), ownerId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(ownerId)
+          && isValidId(ownerId)
+          && isValidId(orderId)
+          && isValidOrder(incoming(), ownerId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'code', 'customerName', 'phone', 'items', 'address',
+              'eta', 'notes', 'notifyEnabled', 'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'statusId', 'lastMessageAt', 'lastMessageState', 'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'lastMessageAt', 'lastMessageState', 'updatedAt'
+            ])
+          );
+        allow delete: if isValidId(ownerId) && isValidId(orderId) && isOwner(ownerId);
+      }
+
+      match /statuses/{statusId} {
+        allow get: if isValidId(ownerId) && isValidId(statusId) && isOwner(ownerId);
+        allow list: if isOwner(ownerId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(ownerId)
+          && isValidId(ownerId)
+          && isValidId(statusId)
+          && isValidStatusButton(incoming(), ownerId)
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(ownerId)
+          && isValidId(ownerId)
+          && isValidId(statusId)
+          && isValidStatusButton(incoming(), ownerId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().isDefault == existing().isDefault
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'label', 'shortLabel', 'tone', 'autoSend', 'template', 'sortOrder', 'updatedAt'
+          ]);
+        allow delete: if isValidId(ownerId)
+          && isValidId(statusId)
+          && isOwner(ownerId)
+          && existing().isDefault == false;
+      }
+
+      match /dispatch_queue/{jobId} {
+        allow get: if isValidId(ownerId) && isValidId(jobId) && isOwner(ownerId);
+        allow list: if isOwner(ownerId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(ownerId)
+          && isValidId(ownerId)
+          && isValidId(jobId)
+          && isValidDispatchJob(incoming(), ownerId)
+          && incoming().state == 'pending'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(ownerId)
+          && isValidId(ownerId)
+          && isValidId(jobId)
+          && isValidDispatchJob(incoming(), ownerId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && existing().state != 'sent'
+          && (
+            (existing().state == 'pending'
+              && incoming().state == 'processing'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['state', 'updatedAt'])) ||
+            ((existing().state == 'pending' || existing().state == 'processing')
+              && (incoming().state == 'sent' || incoming().state == 'failed')
+              && incoming().diff(existing()).affectedKeys().hasOnly(['state', 'error', 'whatsappMessageId', 'updatedAt'])) ||
+            (existing().state == 'failed'
+              && incoming().state == 'pending'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['state', 'error', 'updatedAt']))
+          );
+        allow delete: if isValidId(ownerId) && isValidId(jobId) && isOwner(ownerId);
+      }
+    }
+  }
+}

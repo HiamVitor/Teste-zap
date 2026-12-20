@@ -19,6 +19,11 @@ interface ConnectionViewProps {
   settings: AppSettings;
   isStaticMode: boolean;
   apiBaseUrl: string;
+  cloudUserEmail: string | null;
+  cloudRelayConnected: boolean;
+  cloudRelayPhone: string;
+  onSignInCloud: () => Promise<void>;
+  onSignOutCloud: () => Promise<void>;
   onSaveApiBaseUrl: (url: string) => Promise<void>;
   onConnectQr: (reset?: boolean) => Promise<void>;
   onConnectPhone: (phone: string) => Promise<void>;
@@ -33,6 +38,11 @@ export function ConnectionView({
   settings,
   isStaticMode,
   apiBaseUrl,
+  cloudUserEmail,
+  cloudRelayConnected,
+  cloudRelayPhone,
+  onSignInCloud,
+  onSignOutCloud,
   onSaveApiBaseUrl,
   onConnectQr,
   onConnectPhone,
@@ -432,8 +442,48 @@ export function ConnectionView({
         )}
       </section>
 
-      {/* Coluna lateral: teste de envio + persistência sempre conectada */}
+      {/* Coluna lateral: sincronização em nuvem + teste de envio + persistência */}
       <div className="xl:col-span-5 space-y-6">
+        <section className="rounded-xl bg-white border border-[#E2E6E3] p-6">
+          <h3 className="text-base font-semibold text-[#141A16]">
+            Sincronizar todos os sites
+          </h3>
+          <p className="text-sm text-[#5C6660] mt-1">
+            Entre com a mesma conta Google aqui e no GitHub Pages: qualquer mudança de botão feita em outro site dispara a mensagem pelo WhatsApp que estiver conectado.
+          </p>
+
+          {cloudUserEmail ? (
+            <div className="mt-4 space-y-3">
+              <div className="rounded-lg bg-[#F3FAF6] border border-[#CBE5D6] px-3.5 py-2.5 text-sm">
+                <p className="font-medium text-[#0E703B]">Nuvem conectada</p>
+                <p className="text-xs text-[#2A332D] mt-0.5 truncate">{cloudUserEmail}</p>
+                <p className="text-xs text-[#4B554F] mt-1">
+                  {cloudRelayConnected
+                    ? `WhatsApp ponte ativo${cloudRelayPhone ? ` (${formatPhone(cloudRelayPhone)})` : ''}`
+                    : 'Aguardando um aparelho com WhatsApp conectado'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void runAction('signOutCloud', onSignOutCloud)}
+                disabled={busyAction !== null}
+                className="px-3.5 py-2 text-xs font-medium text-[#4B554F] bg-[#F2F4F2] hover:bg-[#E5EAE6] rounded-lg transition-colors"
+              >
+                Sair da sincronização
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void runAction('signInCloud', onSignInCloud)}
+              disabled={busyAction !== null}
+              className="mt-4 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-[#128C4A] hover:bg-[#0E703B] rounded-lg transition-colors disabled:opacity-60"
+            >
+              {busyAction === 'signInCloud' ? 'Conectando...' : 'Entrar com Google e sincronizar'}
+            </button>
+          )}
+        </section>
+
         <section className="rounded-xl bg-white border border-[#E2E6E3] p-6">
           <h3 className="text-base font-semibold text-[#141A16]">Teste rápido de envio</h3>
           <p className="text-sm text-[#5C6660] mt-1">

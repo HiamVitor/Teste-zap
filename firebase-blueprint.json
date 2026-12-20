@@ -1,0 +1,259 @@
+{
+  "entities": {
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Configurações compartilhadas e estado do retransmissor WhatsApp do usuário autenticado.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "businessName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "defaultCountryCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4,
+          "pattern": "^[0-9]+$"
+        },
+        "autoReconnect": {
+          "type": "boolean"
+        },
+        "autoStartSession": {
+          "type": "boolean"
+        },
+        "relayConnected": {
+          "type": "boolean"
+        },
+        "relayPhone": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "relayName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "relayHeartbeatAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "businessName", "defaultCountryCode", "autoReconnect", "autoStartSession", "relayConnected", "updatedAt"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Pedido e número de WhatsApp cadastrado do cliente sincronizado em tempo real.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 20,
+          "pattern": "^[0-9]+$"
+        },
+        "items": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "address": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "eta": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "statusId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "notifyEnabled": {
+          "type": "boolean"
+        },
+        "lastMessageAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "lastMessageState": {
+          "type": "string",
+          "enum": ["none", "queued", "sent", "failed"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "code", "customerName", "phone", "items", "address", "eta", "notes", "statusId", "notifyEnabled", "lastMessageState", "createdAt", "updatedAt"]
+    },
+    "StatusButton": {
+      "title": "StatusButton",
+      "description": "Botão de status configurável e modelo de mensagem automática do WhatsApp.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "shortLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 28
+        },
+        "tone": {
+          "type": "string",
+          "enum": ["slate", "amber", "blue", "emerald", "teal", "rose"]
+        },
+        "autoSend": {
+          "type": "boolean"
+        },
+        "template": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "sortOrder": {
+          "type": "number"
+        },
+        "isDefault": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "label", "shortLabel", "tone", "autoSend", "template", "sortOrder", "isDefault", "updatedAt"]
+    },
+    "DispatchJob": {
+      "title": "DispatchJob",
+      "description": "Fila compartilhada de mensagens que dispara automaticamente no WhatsApp conectado a partir de alterações feitas em qualquer site.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "orderCode": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 20,
+          "pattern": "^[0-9]+$"
+        },
+        "statusId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "statusLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "trigger": {
+          "type": "string",
+          "enum": ["auto", "manual", "test"]
+        },
+        "state": {
+          "type": "string",
+          "enum": ["pending", "processing", "sent", "failed"]
+        },
+        "error": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "whatsappMessageId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "origin": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "customerName", "phone", "statusLabel", "message", "trigger", "state", "origin", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/workspaces/{ownerId}": {
+      "schema": { "$ref": "#/entities/Workspace" },
+      "description": "Configurações globais e status do WhatsApp retransmissor do usuário."
+    },
+    "/workspaces/{ownerId}/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Pedidos e telefones cadastrados do usuário."
+    },
+    "/workspaces/{ownerId}/statuses/{statusId}": {
+      "schema": { "$ref": "#/entities/StatusButton" },
+      "description": "Botões de status e modelos de mensagem automática do usuário."
+    },
+    "/workspaces/{ownerId}/dispatch_queue/{jobId}": {
+      "schema": { "$ref": "#/entities/DispatchJob" },
+      "description": "Fila em tempo real de disparos automáticos e histórico de envios."
+    }
+  }
+}

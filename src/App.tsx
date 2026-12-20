@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
+  Cloud,
   History,
   Menu,
   MessageSquareText,
@@ -14,6 +16,30 @@ import { OrderModal } from './components/OrderModal.tsx';
 import { OrdersView } from './components/OrdersView.tsx';
 import { QuickMessageModal } from './components/QuickMessageModal.tsx';
 import { TemplatesView } from './components/TemplatesView.tsx';
+import { auth, googleProvider } from './firebase.ts';
+import {
+  claimCloudDispatchJob,
+  clearCloudDispatchHistory,
+  deleteCloudOrder,
+  deleteCloudStatusButton,
+  enqueueCloudDispatch,
+  ensureCloudWorkspace,
+  finishCloudDispatchJob,
+  jobToMessageLog,
+  publishRelayStatus,
+  retryCloudDispatchJob,
+  saveCloudOrder,
+  saveCloudStatusButton,
+  subscribeDispatchQueue,
+  subscribeOrders,
+  subscribeStatuses,
+  subscribeWorkspace,
+  updateCloudOrderNotify,
+  updateCloudOrderStatus,
+  updateCloudSettings,
+  type CloudDispatchJob,
+  type CloudWorkspaceMeta,
+} from './lib/cloudSync.ts';
 import { apiRequest, getPhaseMeta, previewTemplate } from './lib/format.ts';
 import {
   appendLocalLog,
@@ -79,6 +105,13 @@ export default function App() {
   const [isStaticMode, setIsStaticMode] = useState(false);
   const [apiBaseUrl, setApiBaseUrl] = useState<string>(() => getSavedApiBaseUrl());
 
+  const [cloudUser, setCloudUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [cloudReady, setCloudReady] = useState(false);
+  const [cloudMeta, setCloudMeta] = useState<CloudWorkspaceMeta | null>(null);
+  const [cloudJobs, setCloudJobs] = useState<CloudDispatchJob[]>([]);
+  const processingJobIdsRef = useRef<Set<string>>(new Set());
+
   const [whatsapp, setWhatsapp] = useState<WhatsAppState>(DEFAULT_WHATSAPP);
   const [statuses, setStatuses] = useState<StatusDefinition[]>([]);
   const [orders, setOrders] = useState<OrderRecord[]>([]);
@@ -89,6 +122,8 @@ export default function App() {
   const [editingOrder, setEditingOrder] = useState<OrderRecord | null>(null);
   const [quickMsgOrder, setQuickMsgOrder] = useState<OrderRecord | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
+
+  const isCloudActive = Boolean(cloudUser && cloudReady);
 
   const showToast = useCallback(
     (
@@ -110,6 +145,20 @@ export default function App() {
     },
     []
   );
+
+  // Firebase Auth listener
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setCloudUser(user);
+      setAuthReady(true);
+      if (!user) {
+        setCloudReady(false);
+        setCloudMeta(null);
+        setCloudJobs([]);
+      }
+    });
+    return unsub;
+  }, []);
 
   const applyLocalStore = useCallback((store: LocalStoreData) => {
     setStatuses(store.statuses);
@@ -147,25 +196,89 @@ export default function App() {
         }
         setIsStaticMode(false);
         setWhatsapp(res.data.whatsapp);
-        setStatuses(res.data.statuses);
-        setOrders(res.data.orders);
-        setLogs(res.data.logs);
-        setSettings(res.data.settings);
+        setStatuses((prev) => (cloudUser ? prev : res.data.statuses));
+        setOrders((prev) => (cloudUser ? prev : res.data.orders));
+        setLogs((prev) => (cloudUser ? prev : res.data.logs));
+        setSettings((prev) => (cloudUser ? prev : res.data.settings));
       } catch {
-        // Sem backend Node.js (ex.: GitHub Pages) — opera em modo navegador com localStorage
         setIsStaticMode(true);
-        applyLocalStore(loadLocalStore());
+        if (!cloudUser) {
+          applyLocalStore(loadLocalStore());
+        }
       } finally {
         setLoading(false);
       }
     },
-    [apiBaseUrl, applyLocalStore]
+    [apiBaseUrl, applyLocalStore, cloudUser]
   );
 
   useEffect(() => {
     void loadBootstrap();
   }, [loadBootstrap]);
 
+  // Firestore real-time sync (orders, statuses, settings, dispatch_queue)
+  const seedDataRef = useRef({ settings, statuses, orders });
+  useEffect(() => {
+    seedDataRef.current = { settings, statuses, orders };
+  }, [settings, statuses, orders]);
+
+  useEffect(() => {
+    if (!authReady || !cloudUser) return;
+    const uid = cloudUser.uid;
+    let active = true;
+    const unsubs: (() => void)[] = [];
+
+    void (async () => {
+      try {
+        await ensureCloudWorkspace(
+          uid,
+          seedDataRef.current.settings,
+          seedDataRef.current.statuses,
+          seedDataRef.current.orders
+        );
+        if (!active) return;
+
+        unsubs.push(
+          subscribeWorkspace(uid, (meta) => {
+            setCloudMeta(meta);
+            setSettings({
+              businessName: meta.businessName,
+              defaultCountryCode: meta.defaultCountryCode,
+              autoReconnect: meta.autoReconnect,
+              autoStartSession: meta.autoStartSession,
+            });
+          })
+        );
+        unsubs.push(
+          subscribeOrders(uid, (cloudOrders) => {
+            setOrders(cloudOrders);
+          })
+        );
+        unsubs.push(
+          subscribeStatuses(uid, (cloudStatuses) => {
+            setStatuses(cloudStatuses);
+          })
+        );
+        unsubs.push(
+          subscribeDispatchQueue(uid, (jobs) => {
+            setCloudJobs(jobs);
+            setLogs(jobs.map(jobToMessageLog));
+          })
+        );
+        setCloudReady(true);
+      } catch (err) {
+        console.error('[RotaZap] Falha ao sincronizar nuvem:', err);
+        showToast('error', 'Não foi possível ativar a sincronização em nuvem.');
+      }
+    })();
+
+    return () => {
+      active = false;
+      unsubs.forEach((fn) => fn());
+    };
+  }, [authReady, cloudUser, showToast]);
+
+  // SSE stream do servidor local (WhatsApp QR / pairing / estado de conexão)
   useEffect(() => {
     if (isStaticMode) return;
     const eventsUrl = apiBaseUrl ? `${apiBaseUrl}/api/events` : '/api/events';
@@ -175,10 +288,11 @@ export default function App() {
         const next = JSON.parse((evt as MessageEvent).data) as WhatsAppState;
         setWhatsapp(next);
       } catch {
-        // Ignora evento inválido
+        // Ignora
       }
     });
     source.addEventListener('orders', (evt) => {
+      if (isCloudActive) return;
       try {
         const next = JSON.parse((evt as MessageEvent).data) as OrderRecord[];
         setOrders(next);
@@ -187,6 +301,7 @@ export default function App() {
       }
     });
     source.addEventListener('statuses', (evt) => {
+      if (isCloudActive) return;
       try {
         const next = JSON.parse((evt as MessageEvent).data) as StatusDefinition[];
         setStatuses(next);
@@ -195,6 +310,7 @@ export default function App() {
       }
     });
     source.addEventListener('settings', (evt) => {
+      if (isCloudActive) return;
       try {
         const next = JSON.parse((evt as MessageEvent).data) as AppSettings;
         setSettings(next);
@@ -203,6 +319,7 @@ export default function App() {
       }
     });
     source.addEventListener('log', (evt) => {
+      if (isCloudActive) return;
       try {
         const next = JSON.parse((evt as MessageEvent).data) as MessageLog;
         setLogs((prev) => {
@@ -215,13 +332,124 @@ export default function App() {
       }
     });
     source.addEventListener('logs_cleared', () => {
-      setLogs([]);
+      if (!isCloudActive) setLogs([]);
     });
 
     return () => {
       source.close();
     };
-  }, [apiBaseUrl, isStaticMode]);
+  }, [apiBaseUrl, isCloudActive, isStaticMode]);
+
+  // Publica na nuvem se ESTE dispositivo está atuando como ponte do WhatsApp
+  useEffect(() => {
+    if (!isCloudActive || !cloudUser || isStaticMode) return;
+    const connected = whatsapp.phase === 'connected';
+    void publishRelayStatus(
+      cloudUser.uid,
+      connected,
+      whatsapp.connectedPhone,
+      whatsapp.connectedName
+    ).catch(() => {});
+  }, [
+    cloudUser,
+    isCloudActive,
+    isStaticMode,
+    whatsapp.connectedName,
+    whatsapp.connectedPhone,
+    whatsapp.phase,
+  ]);
+
+  // CONSUMIDOR DA FILA: se este navegador tem o WhatsApp conectado, envia automaticamente
+  // qualquer mudança de botão vinda do GitHub Pages, celular ou outro computador!
+  useEffect(() => {
+    if (!isCloudActive || !cloudUser || isStaticMode || whatsapp.phase !== 'connected') {
+      return;
+    }
+    const pendingJobs = cloudJobs.filter(
+      (j) => j.state === 'pending' && !processingJobIdsRef.current.has(j.id)
+    );
+    if (pendingJobs.length === 0) return;
+
+    const uid = cloudUser.uid;
+    pendingJobs.forEach((job) => {
+      processingJobIdsRef.current.add(job.id);
+      void (async () => {
+        try {
+          await claimCloudDispatchJob(uid, job.id);
+          const res = await apiRequest<DispatchOutcome & { error?: string }>(
+            '/api/whatsapp/send-direct',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                phone: job.phone,
+                message: job.message,
+                customerName: job.customerName,
+                orderCode: job.orderCode || undefined,
+                statusLabel: job.statusLabel,
+                trigger: job.trigger,
+              }),
+            },
+            apiBaseUrl
+          );
+          if (res.ok && res.data.state === 'sent') {
+            await finishCloudDispatchJob(
+              uid,
+              job.id,
+              {
+                state: 'sent',
+                whatsappMessageId: res.data.log?.whatsappMessageId || null,
+              },
+              job.orderId || undefined
+            );
+            showToast(
+              'success',
+              `Automação enviada para ${job.customerName}${job.origin ? ` (acionada via ${job.origin})` : ''}!`
+            );
+          } else {
+            await finishCloudDispatchJob(
+              uid,
+              job.id,
+              {
+                state: 'failed',
+                error: res.data.reason || res.data.error || 'Falha ao enviar pelo WhatsApp.',
+              },
+              job.orderId || undefined
+            );
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Erro ao processar fila.';
+          await finishCloudDispatchJob(
+            uid,
+            job.id,
+            { state: 'failed', error: msg },
+            job.orderId || undefined
+          ).catch(() => {});
+        } finally {
+          processingJobIdsRef.current.delete(job.id);
+        }
+      })();
+    });
+  }, [apiBaseUrl, cloudJobs, cloudUser, isCloudActive, isStaticMode, showToast, whatsapp.phase]);
+
+  async function handleSignInCloud() {
+    try {
+      await signInWithPopup(auth, googleProvider);
+      showToast('success', 'Conta Google conectada! Sincronizando todos os sites...');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Não foi possível entrar com Google.';
+      showToast('error', msg);
+    }
+  }
+
+  async function handleSignOutCloud() {
+    await signOut(auth);
+    showToast('info', 'Sincronização em nuvem desconectada.');
+    if (isStaticMode) {
+      applyLocalStore(loadLocalStore());
+    } else {
+      void loadBootstrap();
+    }
+  }
 
   async function handleSaveApiBaseUrl(rawUrl: string) {
     const clean = saveApiBaseUrl(rawUrl);
@@ -237,16 +465,13 @@ export default function App() {
     if (isStaticMode) {
       showToast(
         'info',
-        'No GitHub Pages não há servidor Node.js. Informe a URL do servidor abaixo para gerar QR Code.'
+        'Use o botão "Entrar com Google e sincronizar" ao lado para enviar através do WhatsApp conectado em outro aparelho.'
       );
       return;
     }
     const res = await apiRequest<WhatsAppState & { error?: string }>(
       '/api/whatsapp/connect-qr',
-      {
-        method: 'POST',
-        body: JSON.stringify({ reset }),
-      },
+      { method: 'POST', body: JSON.stringify({ reset }) },
       apiBaseUrl
     );
     if (!res.ok) {
@@ -260,16 +485,13 @@ export default function App() {
     if (isStaticMode) {
       showToast(
         'info',
-        'No GitHub Pages não há servidor Node.js. Informe a URL do servidor abaixo para gerar o código.'
+        'Use o botão "Entrar com Google e sincronizar" ao lado para enviar através do WhatsApp conectado em outro aparelho.'
       );
       return;
     }
     const res = await apiRequest<WhatsAppState & { error?: string }>(
       '/api/whatsapp/connect-phone',
-      {
-        method: 'POST',
-        body: JSON.stringify({ phone }),
-      },
+      { method: 'POST', body: JSON.stringify({ phone }) },
       apiBaseUrl
     );
     if (!res.ok) {
@@ -292,17 +514,13 @@ export default function App() {
       return;
     }
     setWhatsapp(res.data);
-    showToast('info', 'Tentando restabelecer conexão com o WhatsApp...');
   }
 
   async function handleDisconnect(logout: boolean) {
     if (isStaticMode) return;
     const res = await apiRequest<WhatsAppState & { error?: string }>(
       '/api/whatsapp/disconnect',
-      {
-        method: 'POST',
-        body: JSON.stringify({ logout }),
-      },
+      { method: 'POST', body: JSON.stringify({ logout }) },
       apiBaseUrl
     );
     if (!res.ok) {
@@ -314,20 +532,34 @@ export default function App() {
   }
 
   async function handleTestSend(phone: string, message: string): Promise<boolean> {
+    if (isCloudActive && cloudUser) {
+      await enqueueCloudDispatch(
+        cloudUser.uid,
+        {
+          customerName: 'Teste de envio',
+          phone,
+          statusLabel: 'Teste manual',
+          message,
+          trigger: 'test',
+        },
+        settings.defaultCountryCode
+      );
+      showToast(
+        'success',
+        cloudMeta?.relayConnected || whatsapp.phase === 'connected'
+          ? 'Teste enviado pela fila em nuvem!'
+          : 'Teste na fila — será enviado assim que o WhatsApp ponte conectar.'
+      );
+      return true;
+    }
     if (isStaticMode) {
       const link = buildWhatsAppDeepLink(phone, message, settings.defaultCountryCode);
-      showToast('info', 'Modo navegador ativo.', {
-        href: link,
-        label: 'Abrir no WhatsApp',
-      });
+      showToast('info', 'Modo navegador ativo.', { href: link, label: 'Abrir no WhatsApp' });
       return true;
     }
     const res = await apiRequest<DispatchOutcome & { error?: string }>(
       '/api/whatsapp/test',
-      {
-        method: 'POST',
-        body: JSON.stringify({ phone, message }),
-      },
+      { method: 'POST', body: JSON.stringify({ phone, message }) },
       apiBaseUrl
     );
     if (!res.ok) {
@@ -339,6 +571,11 @@ export default function App() {
   }
 
   async function handleUpdateSettings(patch: Partial<AppSettings>) {
+    if (isCloudActive && cloudUser) {
+      await updateCloudSettings(cloudUser.uid, patch);
+      showToast('success', 'Configurações sincronizadas na nuvem.');
+      return;
+    }
     if (isStaticMode) {
       updateLocalStore((store) => ({
         ...store,
@@ -349,10 +586,7 @@ export default function App() {
     }
     const res = await apiRequest<AppSettings & { error?: string }>(
       '/api/settings',
-      {
-        method: 'PATCH',
-        body: JSON.stringify(patch),
-      },
+      { method: 'PATCH', body: JSON.stringify(patch) },
       apiBaseUrl
     );
     if (!res.ok) {
@@ -377,6 +611,38 @@ export default function App() {
     notifyEnabled: boolean;
     sendInitialMessage?: boolean;
   }): Promise<boolean> {
+    if (isCloudActive && cloudUser) {
+      const orderId = await saveCloudOrder(cloudUser.uid, payload, settings.defaultCountryCode);
+      if (!payload.id && payload.sendInitialMessage && payload.notifyEnabled) {
+        const st = statuses.find((s) => s.id === (payload.statusId || statuses[0]?.id));
+        if (st && st.autoSend && st.template.trim()) {
+          const text = previewTemplate(st.template, st.label, settings.businessName, {
+            code: payload.code || '#000',
+            customerName: payload.customerName,
+            items: payload.items,
+            address: payload.address,
+            eta: payload.eta,
+          });
+          await enqueueCloudDispatch(
+            cloudUser.uid,
+            {
+              orderId,
+              orderCode: payload.code || '',
+              customerName: payload.customerName,
+              phone: payload.phone,
+              statusId: st.id,
+              statusLabel: st.label,
+              message: text,
+              trigger: 'auto',
+            },
+            settings.defaultCountryCode
+          );
+        }
+      }
+      showToast('success', payload.id ? 'Pedido atualizado em todos os sites.' : 'Pedido salvo e sincronizado.');
+      return true;
+    }
+
     if (isStaticMode) {
       if (payload.id) {
         updateLocalStore((store) => ({
@@ -410,10 +676,7 @@ export default function App() {
     if (payload.id) {
       const res = await apiRequest<OrderRecord & { error?: string }>(
         `/api/orders/${payload.id}`,
-        {
-          method: 'PATCH',
-          body: JSON.stringify(payload),
-        },
+        { method: 'PATCH', body: JSON.stringify(payload) },
         apiBaseUrl
       );
       if (!res.ok) {
@@ -429,36 +692,63 @@ export default function App() {
       order?: OrderRecord;
       dispatch?: DispatchOutcome;
       error?: string;
-    }>(
-      '/api/orders',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
-      apiBaseUrl
-    );
+    }>('/api/orders', { method: 'POST', body: JSON.stringify(payload) }, apiBaseUrl);
     if (!res.ok || !res.data.order) {
       showToast('error', res.data.error || 'Erro ao cadastrar pedido.');
       return false;
     }
     const created = res.data.order;
     setOrders((prev) => (prev.some((o) => o.id === created.id) ? prev : [created, ...prev]));
-    if (res.data.dispatch?.attempted) {
-      if (res.data.dispatch.state === 'sent') {
-        showToast('success', `Pedido ${created.code} criado e mensagem enviada no WhatsApp.`);
-      } else {
-        showToast(
-          'error',
-          `Pedido salvo, mas o envio falhou: ${res.data.dispatch.reason || 'verifique a conexão.'}`
-        );
-      }
-    } else {
-      showToast('success', `Pedido ${created.code} cadastrado.`);
-    }
+    showToast('success', `Pedido ${created.code} cadastrado.`);
     return true;
   }
 
   async function handleChangeStatus(orderId: string, statusId: string) {
+    if (isCloudActive && cloudUser) {
+      const order = orders.find((o) => o.id === orderId);
+      const st = statuses.find((s) => s.id === statusId);
+      if (!order || !st) return;
+
+      const shouldSend = order.notifyEnabled && st.autoSend && st.template.trim().length > 0;
+      await updateCloudOrderStatus(
+        cloudUser.uid,
+        orderId,
+        statusId,
+        shouldSend ? 'queued' : order.lastMessageState || 'none'
+      );
+
+      if (shouldSend) {
+        const text = previewTemplate(st.template, st.label, settings.businessName, {
+          ...order,
+          statusId: st.id,
+        });
+        await enqueueCloudDispatch(
+          cloudUser.uid,
+          {
+            orderId: order.id,
+            orderCode: order.code,
+            customerName: order.customerName,
+            phone: order.phone,
+            statusId: st.id,
+            statusLabel: st.label,
+            message: text,
+            trigger: 'auto',
+          },
+          settings.defaultCountryCode
+        );
+        const relayOnline = whatsapp.phase === 'connected' || Boolean(cloudMeta?.relayConnected);
+        showToast(
+          relayOnline ? 'success' : 'info',
+          relayOnline
+            ? `${order.code} → ${st.shortLabel}. Enviando pelo WhatsApp vinculado!`
+            : `${order.code} → ${st.shortLabel}. Na fila aguardando o WhatsApp conectado.`
+        );
+      } else {
+        showToast('info', `${order.code} atualizado para "${st.shortLabel}" em todos os sites.`);
+      }
+      return;
+    }
+
     if (isStaticMode) {
       const store = loadLocalStore();
       const order = store.orders.find((o) => o.id === orderId);
@@ -471,8 +761,10 @@ export default function App() {
         updatedAt: new Date().toISOString(),
       };
       const text = previewTemplate(st.template, st.label, store.settings.businessName, updatedOrder);
-      const nextOrders = store.orders.map((o) => (o.id === orderId ? updatedOrder : o));
-      const updatedStore: LocalStoreData = { ...store, orders: nextOrders };
+      const updatedStore: LocalStoreData = {
+        ...store,
+        orders: store.orders.map((o) => (o.id === orderId ? updatedOrder : o)),
+      };
 
       if (order.notifyEnabled && st.autoSend && text.trim()) {
         const logged = appendLocalLog(updatedStore, {
@@ -485,7 +777,7 @@ export default function App() {
           message: text,
           trigger: 'auto',
           state: 'queued',
-          error: 'Modo navegador (GitHub Pages): use o link para enviar pelo WhatsApp.',
+          error: 'Modo navegador: entre com Google para disparar pelo WhatsApp conectado.',
           whatsappMessageId: null,
         });
         applyLocalStore(logged.store);
@@ -513,10 +805,7 @@ export default function App() {
       error?: string;
     }>(
       `/api/orders/${orderId}/status`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ statusId }),
-      },
+      { method: 'POST', body: JSON.stringify({ statusId }) },
       apiBaseUrl
     );
     if (!res.ok || !res.data.order) {
@@ -526,36 +815,22 @@ export default function App() {
     const updatedOrder = res.data.order;
     const st = statuses.find((s) => s.id === statusId);
     setOrders((prev) => prev.map((o) => (o.id === updatedOrder.id ? updatedOrder : o)));
-
     const dispatch = res.data.dispatch;
     if (dispatch?.attempted) {
-      if (dispatch.state === 'sent') {
-        showToast(
-          'success',
-          `${updatedOrder.code} → ${st?.shortLabel || statusId}. Mensagem enviada para ${updatedOrder.customerName}!`
-        );
-      } else {
-        showToast(
-          'error',
-          `Status alterado, mas o WhatsApp não enviou: ${dispatch.reason || 'desconectado.'}`
-        );
-      }
-    } else {
       showToast(
-        'info',
-        `${updatedOrder.code} atualizado para "${st?.shortLabel || statusId}" (sem envio automático).`
+        dispatch.state === 'sent' ? 'success' : 'error',
+        dispatch.state === 'sent'
+          ? `${updatedOrder.code} → ${st?.shortLabel || statusId}. Mensagem enviada para ${updatedOrder.customerName}!`
+          : `Status alterado, mas o WhatsApp não enviou: ${dispatch.reason || 'desconectado.'}`
       );
+    } else {
+      showToast('info', `${updatedOrder.code} atualizado para "${st?.shortLabel || statusId}".`);
     }
   }
 
   async function handleToggleNotify(order: OrderRecord) {
-    if (isStaticMode) {
-      updateLocalStore((store) => ({
-        ...store,
-        orders: store.orders.map((o) =>
-          o.id === order.id ? { ...o, notifyEnabled: !o.notifyEnabled } : o
-        ),
-      }));
+    if (isCloudActive && cloudUser) {
+      await updateCloudOrderNotify(cloudUser.uid, order.id, !order.notifyEnabled);
       showToast(
         'info',
         !order.notifyEnabled
@@ -564,28 +839,31 @@ export default function App() {
       );
       return;
     }
-    const res = await apiRequest<OrderRecord & { error?: string }>(
-      `/api/orders/${order.id}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({ notifyEnabled: !order.notifyEnabled }),
-      },
-      apiBaseUrl
-    );
-    if (!res.ok) {
-      showToast('error', res.data.error || 'Erro ao atualizar preferência.');
+    if (isStaticMode) {
+      updateLocalStore((store) => ({
+        ...store,
+        orders: store.orders.map((o) =>
+          o.id === order.id ? { ...o, notifyEnabled: !o.notifyEnabled } : o
+        ),
+      }));
       return;
     }
-    setOrders((prev) => prev.map((o) => (o.id === res.data.id ? res.data : o)));
-    showToast(
-      'info',
-      res.data.notifyEnabled
-        ? `Avisos automáticos reativados para ${res.data.customerName}.`
-        : `Avisos silenciados para ${res.data.customerName}.`
+    const res = await apiRequest<OrderRecord & { error?: string }>(
+      `/api/orders/${order.id}`,
+      { method: 'PATCH', body: JSON.stringify({ notifyEnabled: !order.notifyEnabled }) },
+      apiBaseUrl
     );
+    if (res.ok) {
+      setOrders((prev) => prev.map((o) => (o.id === res.data.id ? res.data : o)));
+    }
   }
 
   async function handleDeleteOrder(order: OrderRecord) {
+    if (isCloudActive && cloudUser) {
+      await deleteCloudOrder(cloudUser.uid, order.id);
+      showToast('info', `Pedido ${order.code} removido de todos os sites.`);
+      return;
+    }
     if (isStaticMode) {
       updateLocalStore((store) => ({
         ...store,
@@ -594,36 +872,45 @@ export default function App() {
       showToast('info', `Pedido ${order.code} removido.`);
       return;
     }
-    const res = await apiRequest<{ ok?: boolean; error?: string }>(
+    const res = await apiRequest<{ ok?: boolean }>(
       `/api/orders/${order.id}`,
       { method: 'DELETE' },
       apiBaseUrl
     );
-    if (!res.ok) {
-      showToast('error', res.data.error || 'Erro ao excluir pedido.');
-      return;
+    if (res.ok) {
+      setOrders((prev) => prev.filter((o) => o.id !== order.id));
+      showToast('info', `Pedido ${order.code} removido.`);
     }
-    setOrders((prev) => prev.filter((o) => o.id !== order.id));
-    showToast('info', `Pedido ${order.code} removido.`);
   }
 
   async function handleSendQuickMessage(orderId: string, message: string): Promise<boolean> {
+    const order = orders.find((o) => o.id === orderId);
+    if (!order) return false;
+    if (isCloudActive && cloudUser) {
+      await enqueueCloudDispatch(
+        cloudUser.uid,
+        {
+          orderId: order.id,
+          orderCode: order.code,
+          customerName: order.customerName,
+          phone: order.phone,
+          statusLabel: 'Mensagem manual',
+          message,
+          trigger: 'manual',
+        },
+        settings.defaultCountryCode
+      );
+      showToast('success', 'Mensagem enviada para a fila do WhatsApp conectado!');
+      return true;
+    }
     if (isStaticMode) {
-      const order = orders.find((o) => o.id === orderId);
-      if (!order) return false;
       const link = buildWhatsAppDeepLink(order.phone, message, settings.defaultCountryCode);
-      showToast('info', 'Mensagem pronta para envio.', {
-        href: link,
-        label: 'Abrir no WhatsApp',
-      });
+      showToast('info', 'Mensagem pronta para envio.', { href: link, label: 'Abrir no WhatsApp' });
       return true;
     }
     const res = await apiRequest<DispatchOutcome & { error?: string }>(
       `/api/orders/${orderId}/send-message`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ message }),
-      },
+      { method: 'POST', body: JSON.stringify({ message }) },
       apiBaseUrl
     );
     if (!res.ok) {
@@ -639,6 +926,21 @@ export default function App() {
     id: string,
     patch: Partial<Pick<StatusDefinition, 'label' | 'shortLabel' | 'tone' | 'autoSend' | 'template'>>
   ): Promise<boolean> {
+    if (isCloudActive && cloudUser) {
+      const current = statuses.find((s) => s.id === id);
+      if (!current) return false;
+      await saveCloudStatusButton(cloudUser.uid, id, {
+        label: patch.label ?? current.label,
+        shortLabel: patch.shortLabel ?? current.shortLabel,
+        tone: patch.tone ?? current.tone,
+        autoSend: patch.autoSend ?? current.autoSend,
+        template: patch.template ?? current.template,
+        sortOrder: current.sortOrder,
+        isDefault: Boolean(current.isDefault),
+      });
+      showToast('success', 'Mensagem sincronizada em todos os sites.');
+      return true;
+    }
     if (isStaticMode) {
       updateLocalStore((store) => ({
         ...store,
@@ -649,10 +951,7 @@ export default function App() {
     }
     const res = await apiRequest<StatusDefinition & { error?: string }>(
       `/api/statuses/${id}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify(patch),
-      },
+      { method: 'PATCH', body: JSON.stringify(patch) },
       apiBaseUrl
     );
     if (!res.ok) {
@@ -671,6 +970,15 @@ export default function App() {
     autoSend: boolean;
     template: string;
   }): Promise<StatusDefinition | null> {
+    if (isCloudActive && cloudUser) {
+      const id = await saveCloudStatusButton(cloudUser.uid, null, {
+        ...payload,
+        sortOrder: statuses.length,
+        isDefault: false,
+      });
+      showToast('success', `Botão "${payload.shortLabel}" sincronizado em todos os sites.`);
+      return { id, ...payload, sortOrder: statuses.length, isDefault: false };
+    }
     if (isStaticMode) {
       const { store, status } = createLocalStatus(loadLocalStore(), payload);
       applyLocalStore(store);
@@ -679,10 +987,7 @@ export default function App() {
     }
     const res = await apiRequest<StatusDefinition & { error?: string }>(
       '/api/statuses',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
+      { method: 'POST', body: JSON.stringify(payload) },
       apiBaseUrl
     );
     if (!res.ok) {
@@ -690,49 +995,46 @@ export default function App() {
       return null;
     }
     setStatuses((prev) => (prev.some((s) => s.id === res.data.id) ? prev : [...prev, res.data]));
-    showToast('success', `Botão "${res.data.shortLabel}" criado.`);
     return res.data;
   }
 
   async function handleDeleteStatusDef(id: string): Promise<boolean> {
+    if (isCloudActive && cloudUser) {
+      await deleteCloudStatusButton(cloudUser.uid, id);
+      showToast('info', 'Botão removido.');
+      return true;
+    }
     if (isStaticMode) {
       updateLocalStore((store) => {
         if (store.statuses.length <= 2) return store;
         const remaining = store.statuses.filter((s) => s.id !== id);
-        const fallback = remaining[0]?.id || 'recebido';
-        return {
-          ...store,
-          statuses: remaining,
-          orders: store.orders.map((o) => (o.statusId === id ? { ...o, statusId: fallback } : o)),
-        };
+        return { ...store, statuses: remaining };
       });
       showToast('info', 'Botão removido.');
       return true;
     }
-    const res = await apiRequest<{ ok?: boolean; error?: string }>(
+    const res = await apiRequest<{ ok?: boolean }>(
       `/api/statuses/${id}`,
       { method: 'DELETE' },
       apiBaseUrl
     );
-    if (!res.ok) {
-      showToast('error', res.data.error || 'Erro ao excluir botão.');
-      return false;
-    }
+    if (!res.ok) return false;
     setStatuses((prev) => prev.filter((s) => s.id !== id));
-    showToast('info', 'Botão removido.');
     return true;
   }
 
   // --- Handlers Histórico ---
   async function handleRetryLog(logId: string) {
+    if (isCloudActive && cloudUser) {
+      await retryCloudDispatchJob(cloudUser.uid, logId);
+      showToast('info', 'Mensagem recolocada na fila de envio.');
+      return;
+    }
     if (isStaticMode) {
       const log = logs.find((l) => l.id === logId);
       if (!log) return;
       const link = buildWhatsAppDeepLink(log.phone, log.message, settings.defaultCountryCode);
-      showToast('info', 'Envio manual pelo WhatsApp.', {
-        href: link,
-        label: 'Abrir no WhatsApp',
-      });
+      showToast('info', 'Envio manual pelo WhatsApp.', { href: link, label: 'Abrir no WhatsApp' });
       return;
     }
     const res = await apiRequest<{ ok?: boolean; error?: string }>(
@@ -748,6 +1050,11 @@ export default function App() {
   }
 
   async function handleClearLogs() {
+    if (isCloudActive && cloudUser) {
+      await clearCloudDispatchHistory(cloudUser.uid);
+      showToast('info', 'Histórico limpo na nuvem.');
+      return;
+    }
     if (isStaticMode) {
       updateLocalStore((store) => ({ ...store, logs: [] }));
       showToast('info', 'Histórico limpo.');
@@ -760,7 +1067,20 @@ export default function App() {
     }
   }
 
-  const phaseMeta = getPhaseMeta(whatsapp.phase);
+  const effectiveWhatsAppConnected =
+    whatsapp.phase === 'connected' || Boolean(isCloudActive && cloudMeta?.relayConnected);
+
+  const effectiveWhatsAppState: WhatsAppState =
+    effectiveWhatsAppConnected && whatsapp.phase !== 'connected'
+      ? {
+          ...whatsapp,
+          phase: 'connected',
+          connectedPhone: cloudMeta?.relayPhone || null,
+          connectedName: cloudMeta?.relayName || 'WhatsApp ponte',
+        }
+      : whatsapp;
+
+  const phaseMeta = getPhaseMeta(effectiveWhatsAppState.phase);
   const failedCount = logs.filter((l) => l.state === 'failed').length;
 
   const navItems: { id: ActiveTab; label: string; icon: typeof Package; badge?: number }[] = [
@@ -782,7 +1102,7 @@ export default function App() {
     },
     connection: {
       title: 'Conexão WhatsApp',
-      subtitle: 'Mantenha o WhatsApp conectado o tempo todo via QR Code ou código pelo número.',
+      subtitle: 'Conecte o WhatsApp via QR Code ou número e sincronize todos os sites pela nuvem.',
     },
     templates: {
       title: 'Mensagens automáticas',
@@ -881,7 +1201,26 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-[#ECEFED]">
+        <div className="p-4 border-t border-[#ECEFED] space-y-2.5">
+          {cloudUser ? (
+            <div className="rounded-lg px-3 py-2 bg-[#F2F7F4]">
+              <div className="flex items-center gap-2 text-xs font-medium text-[#0E703B]">
+                <Cloud className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Nuvem ativa</span>
+              </div>
+              <p className="text-[11px] text-[#5C6660] truncate mt-0.5">{cloudUser.email}</p>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleSignInCloud()}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-lg px-3 py-2 text-xs font-medium text-[#0E703B] bg-[#EFF6F2] hover:bg-[#E2EFE8] transition-colors"
+            >
+              <Cloud className="w-3.5 h-3.5" />
+              Sincronizar sites
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => {
@@ -896,15 +1235,19 @@ export default function App() {
                 aria-hidden="true"
               />
               <span className={`text-xs font-semibold ${phaseMeta.textClass} truncate`}>
-                {isStaticMode ? 'Modo navegador' : phaseMeta.shortLabel}
+                {effectiveWhatsAppConnected
+                  ? 'Conectado'
+                  : isStaticMode
+                    ? 'Modo navegador'
+                    : phaseMeta.shortLabel}
               </span>
             </div>
             <p className="text-[11px] text-[#5C6660] mt-1 truncate">
-              {isStaticMode
-                ? 'Sem servidor conectado'
-                : whatsapp.phase === 'connected'
-                  ? 'Reconexão automática ativa'
-                  : 'Clique para conectar'}
+              {effectiveWhatsAppConnected
+                ? isCloudActive
+                  ? 'Sincronizado com outros sites'
+                  : 'Reconexão automática ativa'
+                : 'Clique para conectar'}
             </p>
           </button>
         </div>
@@ -933,7 +1276,7 @@ export default function App() {
               className="hidden sm:inline-flex items-center gap-2 text-xs font-medium text-[#4B554F] hover:text-[#141A16] transition-colors whitespace-nowrap"
             >
               <span className={`w-2 h-2 rounded-full ${phaseMeta.dotClass}`} aria-hidden="true" />
-              {isStaticMode ? 'Modo navegador' : phaseMeta.shortLabel}
+              {phaseMeta.shortLabel}
             </button>
 
             <button
@@ -965,7 +1308,7 @@ export default function App() {
               orders={orders}
               statuses={statuses}
               logs={logs}
-              whatsapp={whatsapp}
+              whatsapp={effectiveWhatsAppState}
               onChangeStatus={handleChangeStatus}
               onToggleNotify={handleToggleNotify}
               onOpenNewOrder={() => {
@@ -986,6 +1329,11 @@ export default function App() {
               settings={settings}
               isStaticMode={isStaticMode}
               apiBaseUrl={apiBaseUrl}
+              cloudUserEmail={cloudUser?.email || null}
+              cloudRelayConnected={Boolean(cloudMeta?.relayConnected || whatsapp.phase === 'connected')}
+              cloudRelayPhone={cloudMeta?.relayPhone || whatsapp.connectedPhone || ''}
+              onSignInCloud={handleSignInCloud}
+              onSignOutCloud={handleSignOutCloud}
               onSaveApiBaseUrl={handleSaveApiBaseUrl}
               onConnectQr={handleConnectQr}
               onConnectPhone={handleConnectPhone}
@@ -1006,7 +1354,7 @@ export default function App() {
           ) : (
             <LogsView
               logs={logs}
-              whatsappConnected={whatsapp.phase === 'connected' || isStaticMode}
+              whatsappConnected={effectiveWhatsAppConnected || isStaticMode}
               onRetry={handleRetryLog}
               onClearAll={handleClearLogs}
             />
@@ -1022,13 +1370,13 @@ export default function App() {
         }}
         statuses={statuses}
         editingOrder={editingOrder}
-        whatsappConnected={whatsapp.phase === 'connected'}
+        whatsappConnected={effectiveWhatsAppConnected}
         onSave={handleSaveOrder}
       />
 
       <QuickMessageModal
         order={quickMsgOrder}
-        whatsappConnected={whatsapp.phase === 'connected' || isStaticMode}
+        whatsappConnected={effectiveWhatsAppConnected || isStaticMode}
         onClose={() => setQuickMsgOrder(null)}
         onSend={handleSendQuickMessage}
       />
