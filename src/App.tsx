@@ -436,6 +436,25 @@ export default function App() {
       await signInWithPopup(auth, googleProvider);
       showToast('success', 'Conta Google conectada! Sincronizando todos os sites...');
     } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'este domínio';
+        showToast(
+          'error',
+          `Autorize o domínio "${host}" no Firebase (Authentication → Settings → Authorized domains).`
+        );
+        return;
+      }
+      if (code === 'auth/popup-blocked') {
+        showToast('error', 'Pop-up de login bloqueado pelo navegador. Permita pop-ups e tente novamente.');
+        return;
+      }
+      if (code === 'auth/popup-closed-by-user') {
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Não foi possível entrar com Google.';
       showToast('error', msg);
     }
@@ -449,6 +468,11 @@ export default function App() {
     } else {
       void loadBootstrap();
     }
+  }
+
+  async function handleSwitchCloudAccount() {
+    await signOut(auth);
+    await handleSignInCloud();
   }
 
   async function handleSaveApiBaseUrl(rawUrl: string) {
@@ -1203,12 +1227,29 @@ export default function App() {
 
         <div className="p-4 border-t border-[#ECEFED] space-y-2.5">
           {cloudUser ? (
-            <div className="rounded-lg px-3 py-2 bg-[#F2F7F4]">
+            <div className="rounded-lg px-3 py-2.5 bg-[#F2F7F4] space-y-1.5">
               <div className="flex items-center gap-2 text-xs font-medium text-[#0E703B]">
                 <Cloud className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">Nuvem ativa</span>
               </div>
-              <p className="text-[11px] text-[#5C6660] truncate mt-0.5">{cloudUser.email}</p>
+              <p className="text-[11px] text-[#5C6660] truncate">{cloudUser.email}</p>
+              <div className="flex items-center gap-3 pt-0.5 text-[11px] font-medium">
+                <button
+                  type="button"
+                  onClick={() => void handleSwitchCloudAccount()}
+                  className="text-[#0E703B] hover:underline whitespace-nowrap"
+                >
+                  Trocar conta
+                </button>
+                <span className="text-[#B8C1BB]" aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOutCloud()}
+                  className="text-[#5C6660] hover:text-red-700 whitespace-nowrap"
+                >
+                  Sair
+                </button>
+              </div>
             </div>
           ) : (
             <button

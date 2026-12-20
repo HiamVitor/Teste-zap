@@ -463,14 +463,27 @@ export function ConnectionView({
                     : 'Aguardando um aparelho com WhatsApp conectado'}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => void runAction('signOutCloud', onSignOutCloud)}
-                disabled={busyAction !== null}
-                className="px-3.5 py-2 text-xs font-medium text-[#4B554F] bg-[#F2F4F2] hover:bg-[#E5EAE6] rounded-lg transition-colors"
-              >
-                Sair da sincronização
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void runAction('switchCloud', async () => {
+                    await onSignOutCloud();
+                    await onSignInCloud();
+                  })}
+                  disabled={busyAction !== null}
+                  className="px-3.5 py-2 text-xs font-medium text-white bg-[#128C4A] hover:bg-[#0E703B] rounded-lg transition-colors whitespace-nowrap"
+                >
+                  Trocar conta
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void runAction('signOutCloud', onSignOutCloud)}
+                  disabled={busyAction !== null}
+                  className="px-3.5 py-2 text-xs font-medium text-[#4B554F] bg-[#F2F4F2] hover:bg-[#E5EAE6] rounded-lg transition-colors whitespace-nowrap"
+                >
+                  Sair da sincronização
+                </button>
+              </div>
             </div>
           ) : (
             <button
